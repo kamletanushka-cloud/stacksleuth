@@ -1,7 +1,8 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { PATTERNS } from "../../lib/engine";
+import Link from "next/link";
+import { exampleForPattern, PATTERNS } from "../../lib/engine";
 
 export default function LibraryPage() {
   const [query, setQuery] = useState("");
@@ -16,7 +17,7 @@ export default function LibraryPage() {
       <h1 className="mt-3 text-5xl font-black uppercase tracking-tighter sm:text-6xl">Error library</h1>
       <p className="mt-4 max-w-2xl leading-7 text-[#2c2c32]">
         Every pattern StackSleuth recognises — {PATTERNS.length} across Python, JavaScript, React/Next.js,
-        npm, git, SQL and HTTP. Search by symptom, not just by name.
+        npm, git, SQL and HTTP. Search by symptom, not just by name — then open any pattern as a live investigation with a worked example.
       </p>
       <input
         className="field mt-6 max-w-xl"
@@ -37,6 +38,12 @@ export default function LibraryPage() {
                   <h3 className="mt-1 text-xl font-black leading-snug">{p.title}</h3>
                   <p className="mt-2 text-sm leading-6 text-[#2c2c32]">{p.plain}</p>
                   <p className="mt-3 text-sm leading-6"><span className="font-black uppercase">Fix: </span>{p.fixSteps[0]}.</p>
+                  <Link
+                    href={"/?q=" + encodeURIComponent(exampleForPattern(p.id))}
+                    className="font-mono2 mt-4 inline-block border-[1.5px] border-[#101014] bg-[#fbfbf8] px-3 py-2 text-xs font-bold uppercase tracking-widest hover:bg-[#1d3fd1] hover:text-white"
+                  >
+                    Investigate an example →
+                  </Link>
                 </article>
               ))}
             </div>
