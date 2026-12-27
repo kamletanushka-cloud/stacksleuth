@@ -1,0 +1,80 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light;
+  --paper: #f4f4f0;
+  --ink: #101014;
+  --cobalt: #1d3fd1;
+  --red: #d8232a;
+  --muted: #5a5a60;
+}
+
+body {
+  background:
+    linear-gradient(rgba(16, 16, 20, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(16, 16, 20, 0.045) 1px, transparent 1px),
+    var(--paper);
+  background-size: 56px 56px;
+  color: var(--ink);
+  font-family: var(--font-body), "Helvetica Neue", Arial, sans-serif;
+}
+
+.font-mono2 { font-family: var(--font-mono), ui-monospace, monospace; }
+
+.panel {
+  background: #fbfbf8;
+  border: 1.5px solid var(--ink);
+  box-shadow: 6px 6px 0 rgba(16, 16, 20, 0.9);
+}
+
+.label {
+  font-family: var(--font-mono), monospace;
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.24em;
+  text-transform: uppercase;
+}
+
+.field {
+  width: 100%;
+  border: 1.5px solid var(--ink);
+  border-radius: 0;
+  background: #fff;
+  padding: 1rem;
+  color: var(--ink);
+  outline: none;
+}
+.field:focus { box-shadow: 4px 4px 0 var(--cobalt); }
+.field::placeholder { color: #8a8a90; }
+
+.btn-primary {
+  background: var(--cobalt);
+  color: #fff;
+  border: 1.5px solid var(--ink);
+  padding: 0.8rem 1.7rem;
+  font-weight: 700;
+  box-shadow: 4px 4px 0 rgba(16, 16, 20, 0.9);
+  transition: transform 0.1s ease, box-shadow 0.1s ease;
+}
+.btn-primary:hover { transform: translate(-1px, -1px); box-shadow: 5px 5px 0 rgba(16,16,20,0.9); }
+.btn-primary:disabled { opacity: 0.4; }
+
+.btn-ghost {
+  border: 1.5px solid var(--ink);
+  padding: 0.8rem 1.4rem;
+  font-weight: 700;
+  background: #fbfbf8;
+}
+.btn-ghost:hover { background: #ececf4; }
+
+.code-block {
+  background: #101014;
+  color: #e8eaf6;
+  border: 1.5px solid var(--ink);
+  padding: 1rem;
+  overflow-x: auto;
+  font-family: var(--font-mono), monospace;
+  font-size: 0.85rem;
+  line-height: 1.6;
+  white-space: pre;
+}
