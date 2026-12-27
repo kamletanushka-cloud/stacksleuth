@@ -1,5 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { explain, PATTERNS } from "./engine";
+import {
+  buildVerdictSummary,
+  checklistProgress,
+  compareErrors,
+  exampleForPattern,
+  explain,
+  extractEvidence,
+  getQuestions,
+  makeCaseNumber,
+  PATTERNS,
+  rankCauses,
+  toggleStep,
+} from "./engine";
 
 describe("explain — pasted errors", () => {
   const cases: Array<[string, string]> = [
@@ -64,5 +76,123 @@ describe("explain — manually described errors", () => {
   });
   it("library covers at least 25 patterns", () => {
     expect(PATTERNS.length).toBeGreaterThanOrEqual(25);
+  });
+});
+
+describe("evidence board", () => {
+  it("highlights error class, fingerprint, file/line and quoted suspect without overlaps", () => {
+    const text = "ModuleNotFoundError: No module named 'pandas' (File \"main.py\", line 3)";
+    const spans = extractEvidence(text, explain(text));
+    const kinds = spans.map((s) => s.kind);
+    expect(kinds).toContain("error-class");
+    expect(kinds).toContain("file-line");
+    expect(spans.some((s) => s.text.includes("pandas"))).toBe(true);
+    for (const span of spans) {
+      expect(text.slice(span.start, span.end)).toBe(span.text);
+      expect(span.why.length).toBeGreaterThan(10);
+    }
+    const sorted = [...spans].sort((a, b) => a.start - b.start);
+    for (let i = 1; i < sorted.length; i++) {
+      expect(sorted[i].start).toBeGreaterThanOrEqual(sorted[i - 1].end);
+    }
+  });
+  it("described errors still produce evidence or an empty board, never a crash", () => {
+    const text = "my app says cannot read properties of undefined when I click login";
+    const spans = extractEvidence(text, explain(text));
+    expect(spans.length).toBeGreaterThan(0);
+    expect(extractEvidence("something broke", explain("something broke"))).toEqual([]);
+  });
+});
+
+describe("interrogation reranking", () => {
+  it("pip list = yes eliminates 'not installed' and promotes wrong-environment", () => {
+    const result = explain("ModuleNotFoundError: No module named 'pandas'");
+    const before = rankCauses(result, {});
+    expect(before[0].title).toContain("not installed");
+    const questions = getQuestions(result);
+    expect(questions.length).toBeGreaterThanOrEqual(2);
+    const after = rankCauses(result, { [questions[0].id]: "yes" });
+    expect(after[0].title).toContain("Wrong virtual environment");
+    const notInstalled = after.find((c) => c.title.includes("not installed"));
+    expect(notInstalled?.status).toBe("eliminated");
+    expect(after.reduce((sum, c) => sum + c.weight, 0)).toBeGreaterThanOrEqual(98);
+  });
+  it("pip list = no strengthens 'not installed'", () => {
+    const result = explain("ModuleNotFoundError: No module named 'pandas'");
+    const q = getQuestions(result)[0];
+    const after = rankCauses(result, { [q.id]: "no" });
+    expect(after[0].title).toContain("not installed");
+    expect(after[0].weight).toBeGreaterThan(55);
+  });
+  it("unknown errors get triage questions that rerank", () => {
+    const result = explain("the frobnicate widget exploded mysteriously");
+    const questions = getQuestions(result);
+    expect(questions.length).toBe(3);
+    const after = rankCauses(result, { [questions[1].id]: "yes" });
+    expect(after[0].title).toContain("Environment");
+  });
+  it("every pattern yields at least one interrogation question", () => {
+    for (const pattern of PATTERNS) {
+      const result = explain(exampleForPattern(pattern.id));
+      expect(getQuestions(result).length).toBeGreaterThanOrEqual(1);
+    }
+  });
+});
+
+describe("fix checklist", () => {
+  it("toggles steps and reports progress", () => {
+    let done: number[] = [];
+    done = toggleStep(done, 0);
+    done = toggleStep(done, 2);
+    expect(checklistProgress(4, done)).toEqual({ done: 2, total: 4, pct: 50, complete: false });
+    done = toggleStep(done, 0);
+    expect(done).toEqual([2]);
+    expect(checklistProgress(2, [0, 1]).complete).toBe(true);
+    expect(checklistProgress(0, []).pct).toBe(100);
+  });
+});
+
+describe("case file + verdict", () => {
+  it("case numbers are deterministic and distinct per error", () => {
+    expect(makeCaseNumber("KeyError: 'email'")).toBe(makeCaseNumber("KeyError: 'email'"));
+    expect(makeCaseNumber("KeyError: 'email'")).toMatch(/^CASE-[0-9A-Z]{4}$/);
+    expect(makeCaseNumber("KeyError: 'email'")).not.toBe(makeCaseNumber("KeyError: 'name'"));
+  });
+  it("verdict summary carries case, suspect, fix and status", () => {
+    const result = explain("ModuleNotFoundError: No module named 'pandas'");
+    const summary = buildVerdictSummary({
+      caseNumber: makeCaseNumber("x"),
+      explanation: result,
+      ranked: rankCauses(result, {}),
+      answeredCount: 2,
+      solved: true,
+    });
+    expect(summary).toContain("SOLVED");
+    expect(summary).toContain("Leading cause");
+    expect(summary).toContain("pip");
+  });
+});
+
+describe("compare mode", () => {
+  it("same pattern = same root cause", () => {
+    const c = compareErrors("KeyError: 'email'", "KeyError: 'name'");
+    expect(c.samePattern).toBe(true);
+    expect(c.verdict).toContain("Same root cause");
+  });
+  it("same family = related, different family = separate", () => {
+    expect(compareErrors("KeyError: 'email'", "NameError: name 'x' is not defined").sameCategory).toBe(true);
+    const separate = compareErrors("KeyError: 'email'", "fatal: not a git repository");
+    expect(separate.samePattern).toBe(false);
+    expect(separate.sameCategory).toBe(false);
+  });
+});
+
+describe("library examples", () => {
+  it("every pattern example classifies back to its own pattern", () => {
+    for (const pattern of PATTERNS) {
+      const example = exampleForPattern(pattern.id);
+      expect(example.length, pattern.id).toBeGreaterThan(0);
+      expect(explain(example).id, pattern.id).toBe(pattern.id);
+    }
   });
 });

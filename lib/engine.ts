@@ -16,7 +16,7 @@ export type Explanation = {
   prevention: string;
 };
 
-type Pattern = {
+export type Pattern = {
   id: string;
   title: string;
   category: string;
@@ -432,3 +432,479 @@ export const SAMPLES: { label: string; text: string }[] = [
   { label: "Described in words", text: "my app says cannot read properties of undefined when I click login" },
   { label: "Git push rejected", text: "error: failed to push some refs — rejected, non-fast-forward, fetch first" },
 ];
+
+/* ------------------------------------------------------------------ */
+/* Investigation layer: evidence, interrogation, checklist, verdict   */
+/* ------------------------------------------------------------------ */
+
+export type EvidenceKind = "error-class" | "keyword" | "file-line" | "quoted";
+
+export type EvidenceSpan = {
+  start: number;
+  end: number;
+  text: string;
+  kind: EvidenceKind;
+  why: string;
+};
+
+const KIND_PRIORITY: Record<EvidenceKind, number> = {
+  "error-class": 4,
+  "file-line": 3,
+  keyword: 2,
+  quoted: 1,
+};
+
+/** Find the exact tokens in the pasted text that the diagnosis rests on. */
+export function extractEvidence(raw: string, explanation: Explanation): EvidenceSpan[] {
+  const text = raw;
+  const spans: EvidenceSpan[] = [];
+  const push = (start: number, end: number, kind: EvidenceKind, why: string) => {
+    if (start < 0 || end <= start || end > text.length) return;
+    spans.push({ start, end, text: text.slice(start, end), kind, why });
+  };
+
+  // Error class names, e.g. ModuleNotFoundError, TypeError
+  for (const m of text.matchAll(/\b[A-Z][A-Za-z]*(?:Error|Exception|Warning)\b/g)) {
+    push(m.index, m.index + m[0].length, "error-class",
+      "The error class. This single word narrows the failure to one family — everything else in the message is detail.");
+  }
+
+  // File + line references
+  for (const m of text.matchAll(/[\w./-]+\.(?:py|tsx?|jsx?|sql|json|mjs|cjs)(?::\d+(?::\d+)?)?/gi)) {
+    push(m.index, m.index + m[0].length, "file-line",
+      "Where it blew up. Start reading your code at this file and line — then read upwards, because the cause is usually earlier than the crash.");
+  }
+  for (const m of text.matchAll(/\bline \d+\b/gi)) {
+    push(m.index, m.index + m[0].length, "file-line",
+      "The reported line. Python and browsers report where they gave up, which can be a line or two after the real mistake.");
+  }
+
+  // The exact phrase the matched pattern keyed on
+  const pattern = PATTERNS.find((p) => p.id === explanation.id);
+  if (pattern) {
+    const flags = pattern.test.flags.includes("g") ? pattern.test.flags : pattern.test.flags + "g";
+    const globalTest = new RegExp(pattern.test.source, flags);
+    for (const m of text.matchAll(globalTest)) {
+      push(m.index, m.index + m[0].length, "keyword",
+        "The fingerprint. This exact phrase is what matched the \"" + pattern.title + "\" pattern in the library — paraphrasing it away is why described errors are harder to place.");
+      if (spans.length > 24) break;
+    }
+  }
+
+  // Quoted names: modules, keys, properties
+  for (const m of text.matchAll(/'[^'\n]{1,60}'|"[^"\n]{1,60}"/g)) {
+    push(m.index, m.index + m[0].length, "quoted",
+      "A name the runtime is complaining about — a module, key or property. Check its spelling against where it is defined; a one-letter difference is a classic culprit.");
+  }
+
+  // Resolve overlaps: highest-priority kind wins, then longest span.
+  const sorted = spans.sort((a, b) =>
+    KIND_PRIORITY[b.kind] - KIND_PRIORITY[a.kind] || (b.end - b.start) - (a.end - a.start));
+  const kept: EvidenceSpan[] = [];
+  for (const s of sorted) {
+    if (kept.some((k) => s.start < k.end && k.start < s.end)) continue;
+    kept.push(s);
+  }
+  return kept.sort((a, b) => a.start - b.start).slice(0, 16);
+}
+
+export type Answer = "yes" | "no";
+
+export type InterrogationQuestion = {
+  id: string;
+  text: string;
+  hint: string;
+  /** Multipliers applied to cause weights (by cause index) per answer. */
+  yes: Record<number, number>;
+  no: Record<number, number>;
+  yesNote: string;
+  noNote: string;
+};
+
+const Q = (
+  id: string, text: string, hint: string,
+  yes: Record<number, number>, no: Record<number, number>,
+  yesNote: string, noNote: string,
+): InterrogationQuestion => ({ id, text, hint, yes, no, yesNote, noNote });
+
+const SPECIFIC_QUESTIONS: Record<string, InterrogationQuestion[]> = {
+  "py-module-not-found": [
+    Q("pip-list", "Does `pip list` (in this terminal) show the package?",
+      "Run pip list and look for the package name.",
+      { 0: 0.05, 1: 2.4 }, { 0: 2.6, 1: 0.5 },
+      "Installed but invisible → the running Python is a different environment.",
+      "Not installed here at all → install it into this environment."),
+    Q("same-python", "Do you run the code with the same Python you install with?",
+      "python -m pip and python should point at the same interpreter/venv.",
+      { 1: 0.15, 2: 1.5, 3: 1.5 }, { 1: 2.8 },
+      "Same interpreter → suspicion moves to the import name or a typo.",
+      "Different interpreters → packages land where the code never looks."),
+    Q("import-name", "Is the import name identical to the package name?",
+      "e.g. you install Pillow but import PIL; install scikit-learn, import sklearn.",
+      { 2: 0.15, 3: 1.8 }, { 2: 2.8 },
+      "Names match → check the spelling letter by letter.",
+      "Names differ → that mismatch is very likely the whole story."),
+  ],
+  "js-undefined-property": [
+    Q("from-api", "Does this value come from an API / fetch call?",
+      "Data that arrives after first render is undefined until it lands.",
+      { 0: 2.4 }, { 0: 0.25, 3: 1.9 },
+      "Async data → first render runs before the response exists.",
+      "Local data → look at props and lookups instead."),
+    Q("first-render", "Does it crash on first load, then work after a refresh or delay?",
+      "Timing-dependent crashes point at loading states.",
+      { 0: 2.8, 1: 0.4 }, { 0: 0.35, 1: 1.8, 2: 1.8 },
+      "Classic loading-state bug: render waits for nobody.",
+      "Consistent crash → the value is genuinely missing, not late."),
+    Q("uses-find", "Is there a .find() or array index lookup just before it?",
+      ".find() returns undefined when nothing matches.",
+      { 1: 2.6 }, { 1: 0.1, 2: 1.6 },
+      "The lookup found nothing and the code chained off undefined.",
+      "No lookup → a nested field or prop is missing."),
+  ],
+  "cors": [
+    Q("own-api", "Do you control the API server being called?",
+      "CORS is configured on the server, never fixed from the frontend alone.",
+      { 0: 2.2 }, { 0: 0.4, 1: 1.4 },
+      "You can allow your origin in the server's CORS config.",
+      "Third-party API → proxy it through your own backend route."),
+    Q("credentials", "Are you sending cookies / credentials with the request?",
+      "credentials: 'include' needs exact-origin (not *) permission.",
+      { 1: 2.6 }, { 1: 0.3, 2: 1.7 },
+      "Credentialed requests are stricter: wildcard origins are rejected.",
+      "No credentials → origin allowlist or preflight headers."),
+  ],
+  "hydration": [
+    Q("time-random", "Do you render the current date/time or a random value?",
+      "Server and browser compute different values milliseconds apart.",
+      { 0: 2.6, 1: 2.2 }, { 0: 0.25, 1: 0.25, 2: 1.9, 3: 1.6 },
+      "Nondeterministic render — defer it to useEffect.",
+      "Look at browser-only state or invalid HTML nesting."),
+    Q("browser-state", "Does initial state read localStorage or window?",
+      "The server has neither; first client render must match server HTML.",
+      { 2: 2.8 }, { 2: 0.2, 3: 2.0 },
+      "Move that read into useEffect after mount.",
+      "Check for <div> inside <p> and similar nesting violations."),
+  ],
+  "npm-eresolve": [
+    Q("new-framework", "Did you recently upgrade React / Next.js to a new major?",
+      "Libraries lag framework majors; peer ranges lag with them.",
+      { 0: 2.6 }, { 0: 0.5, 1: 2.0 },
+      "A library has not caught up with your framework version yet.",
+      "Mixed majors inside the tree itself."),
+    Q("named-lib", "Does the error name one specific library as the conflict?",
+      "npm prints exactly which two packages disagree.",
+      { 0: 1.8 }, { 1: 1.8 },
+      "Update or replace that one library first.",
+      "Read the full tree conflict before reaching for flags."),
+  ],
+  "eaddrinuse": [
+    Q("ran-before", "Did you already start this dev server in another terminal?",
+      "The forgotten server is the usual squatter.",
+      { 0: 2.8 }, { 0: 0.4, 1: 2.2 },
+      "Your own earlier server still holds the port.",
+      "Another app owns it — find the PID with lsof."),
+  ],
+  "env-undefined": [
+    Q("works-local", "Does it work locally but fail in production (or the reverse)?",
+      "Env vars are per-environment; local .env.local does not deploy itself.",
+      { 0: 2.8 }, { 0: 0.4, 1: 1.8, 3: 1.6 },
+      "Set the variable in the failing environment and redeploy.",
+      "Check the NEXT_PUBLIC_ prefix and exact spelling."),
+    Q("browser-use", "Is the variable read in browser/client code?",
+      "Client code only sees NEXT_PUBLIC_ variables in Next.js.",
+      { 1: 2.6 }, { 1: 0.2, 2: 1.7 },
+      "Without the prefix it is stripped from the browser bundle.",
+      "Server-side → restart after editing .env files."),
+  ],
+  "git-rejected-push": [
+    Q("github-edit", "Did you edit files directly on GitHub recently?",
+      "Web edits create remote commits your clone does not have.",
+      { 1: 2.6 }, { 0: 2.0 },
+      "Those web commits are why the push is rejected.",
+      "Someone/something pushed meanwhile — pull --rebase."),
+  ],
+  "http-500-502": [
+    Q("after-deploy", "Did it start right after a deploy or config change?",
+      "Missing production env vars are the #1 post-deploy 500.",
+      { 0: 2.6, 2: 1.5 }, { 0: 0.5, 1: 1.9, 3: 1.7 },
+      "Compare production env vars against local ones.",
+      "Check database/upstream health in the server logs."),
+    Q("all-endpoints", "Do all endpoints fail, or just one?",
+      "Everything down = infrastructure; one route = code.",
+      { 1: 2.4, 3: 2.0 }, { 2: 2.6 },
+      "Shared dependency (DB/upstream) is likely down.",
+      "One handler is throwing — read its stack trace."),
+  ],
+  "js-module-not-found": [
+    Q("relative-path", "Is the failing import a relative path (./ or ../)?",
+      "Relative paths break on folder moves and case differences.",
+      { 0: 2.4, 1: 1.8 }, { 2: 2.6 },
+      "Count the ../ levels and compare filename case exactly.",
+      "Package import → it is probably not installed."),
+  ],
+  "react-hooks": [
+    Q("early-return", "Is there an early return (if … return) before this hook?",
+      "Hooks after a conditional return change order between renders.",
+      { 0: 2.8 }, { 0: 0.3, 1: 2.2 },
+      "Move every hook above the first return.",
+      "Look for hooks inside conditions, loops or callbacks."),
+  ],
+  "py-name-error": [
+    Q("defined-above", "Is the name defined above this line in the same scope?",
+      "Order and scope decide what exists when the line runs.",
+      { 0: 2.4 }, { 1: 2.2, 2: 1.8 },
+      "Defined but still failing → spelling differs somewhere.",
+      "It is defined too late, conditionally, or in another scope."),
+  ],
+  "sql-duplicate-key": [
+    Q("double-submit", "Could this insert run twice (retry, double click, re-seed)?",
+      "Duplicate-key errors love repeated writes.",
+      { 0: 2.4, 1: 1.8 }, { 0: 0.4, 2: 2.0 },
+      "Make the write idempotent with ON CONFLICT.",
+      "Check whether the ID sequence fell behind existing rows."),
+  ],
+};
+
+const CATEGORY_QUESTIONS: Record<string, InterrogationQuestion[]> = {
+  Python: [
+    Q("cat-py-venv", "Is your virtual environment activated in this terminal?",
+      "The prompt usually shows (venv) when it is.",
+      { 1: 0.4 }, { 1: 2.2, 0: 1.4 },
+      "Environment is right — look closer at the code/data.",
+      "Wrong environment explains a whole family of Python surprises."),
+    Q("cat-py-recent", "Did this work before your last change?",
+      "Recent-change correlation is the strongest debugging signal there is.",
+      { 0: 1.6 }, { 2: 1.6 },
+      "Diff your last change first.",
+      "It may never have worked — re-read the setup steps."),
+  ],
+  JavaScript: [
+    Q("cat-js-console", "Have you logged the actual value right before the failing line?",
+      "console.log the value and its typeof — guessing is slower.",
+      { 0: 1.5 }, { 0: 1.8 },
+      "Compare the logged shape with what the code expects.",
+      "Log it first; half of JS bugs confess immediately."),
+    Q("cat-js-recent", "Did this break after installing/updating a package?",
+      "Version changes quietly alter APIs and import shapes.",
+      { 1: 1.9 }, { 0: 1.5 },
+      "Check that package's changelog / export style.",
+      "Look at data shape and timing instead."),
+  ],
+  Git: [
+    Q("cat-git-status", "Does `git status` show what you expect?",
+      "Branch, staged files and conflicts — status tells the truth.",
+      { 0: 1.4 }, { 0: 2.0 },
+      "State is as expected; follow the fix steps.",
+      "Fix the state status reveals before anything else."),
+  ],
+  "SQL / database": [
+    Q("cat-sql-env", "Are you connected to the database you think you are?",
+      "Local vs production mix-ups cause phantom missing tables.",
+      { 1: 0.4 }, { 0: 2.4 },
+      "Right database — check migrations and names.",
+      "Wrong database explains 'missing' everything."),
+  ],
+};
+
+const UNKNOWN_QUESTIONS: InterrogationQuestion[] = [
+  Q("unk-before", "Did this exact thing work before?",
+    "Worked-then-broke and never-worked are different investigations.",
+    { 0: 2.6 }, { 0: 0.3, 2: 1.7 },
+    "Something changed — find it with git diff / deploy history.",
+    "Setup or assumption problem from the start."),
+  Q("unk-prod-only", "Does it fail in only one environment (e.g. production but not local)?",
+    "Environment-only failures implicate config, env vars and versions.",
+    { 1: 2.8 }, { 1: 0.3, 2: 1.6 },
+    "Compare env vars, versions and data between environments.",
+    "Reproducible everywhere is good news: debug it locally."),
+  Q("unk-data", "Does it fail only for some inputs / records / users?",
+    "Input-dependent failures implicate data shape.",
+    { 2: 2.8 }, { 2: 0.3, 0: 1.5 },
+    "Find the smallest failing input and inspect its shape.",
+    "Fails for everything → code path or config, not data."),
+];
+
+export function getQuestions(explanation: Explanation): InterrogationQuestion[] {
+  if (!explanation.matched) return UNKNOWN_QUESTIONS;
+  const specific = SPECIFIC_QUESTIONS[explanation.id];
+  if (specific) return specific;
+  return CATEGORY_QUESTIONS[explanation.category] ?? [
+    Q("gen-recent", "Did this start after a recent change (code, package, deploy)?",
+      "Most new errors correlate with the latest change.",
+      { 0: 2.0 }, { 0: 0.5, 1: 1.6 },
+      "Inspect that change first.",
+      "Look at environment and data assumptions."),
+    Q("gen-everywhere", "Does it fail everywhere, or only in one environment?",
+      "One-environment failures implicate config and versions.",
+      { 1: 2.0 }, { 0: 1.5 },
+      "Compare the environments side by side.",
+      "Reproducible everywhere — debug locally with logs."),
+  ];
+}
+
+export type RankedCause = {
+  index: number;
+  title: string;
+  evidence: string;
+  likelihood: Cause["likelihood"];
+  /** Share of total suspicion, 0–100. */
+  weight: number;
+  status: "leading" | "possible" | "eliminated";
+};
+
+const BASE_WEIGHTS = [55, 27, 12, 6, 4];
+
+export function rankCauses(
+  explanation: Explanation,
+  answers: Record<string, Answer>,
+): RankedCause[] {
+  const questions = getQuestions(explanation);
+  const raw = explanation.causes.map((cause, i) => {
+    let w = BASE_WEIGHTS[i] ?? 4;
+    for (const q of questions) {
+      const answer = answers[q.id];
+      if (!answer) continue;
+      const effects = answer === "yes" ? q.yes : q.no;
+      if (effects[i] !== undefined) w *= effects[i];
+    }
+    return { cause, index: i, raw: w };
+  });
+  const total = raw.reduce((sum, r) => sum + r.raw, 0) || 1;
+  const answered = Object.keys(answers).length;
+  const ranked = raw
+    .map((r) => ({
+      index: r.index,
+      title: r.cause.title,
+      evidence: r.cause.evidence,
+      likelihood: r.cause.likelihood,
+      weight: Math.round((r.raw / total) * 100),
+      status: "possible" as RankedCause["status"],
+    }))
+    .sort((a, b) => b.weight - a.weight);
+  ranked.forEach((r, position) => {
+    if (position === 0) r.status = "leading";
+    else if (answered > 0 && r.weight < 5) r.status = "eliminated";
+  });
+  return ranked;
+}
+
+/* ------------------------- fix checklist ------------------------- */
+
+export function toggleStep(done: number[], stepIndex: number): number[] {
+  return done.includes(stepIndex)
+    ? done.filter((d) => d !== stepIndex)
+    : [...done, stepIndex].sort((a, b) => a - b);
+}
+
+export function checklistProgress(totalSteps: number, done: number[]) {
+  const doneCount = done.filter((d) => d >= 0 && d < totalSteps).length;
+  return {
+    done: doneCount,
+    total: totalSteps,
+    pct: totalSteps === 0 ? 100 : Math.round((doneCount / totalSteps) * 100),
+    complete: totalSteps > 0 && doneCount === totalSteps,
+  };
+}
+
+/* --------------------------- case file --------------------------- */
+
+export function makeCaseNumber(input: string): string {
+  let hash = 0;
+  const text = input.trim().toLowerCase();
+  for (let i = 0; i < text.length; i++) {
+    hash = (hash * 31 + text.charCodeAt(i)) >>> 0;
+  }
+  const suffix = hash.toString(36).toUpperCase().padStart(4, "0").slice(-4);
+  return "CASE-" + suffix;
+}
+
+export function buildVerdictSummary(args: {
+  caseNumber: string;
+  explanation: Explanation;
+  ranked: RankedCause[];
+  answeredCount: number;
+  solved: boolean;
+}): string {
+  const { caseNumber, explanation, ranked, answeredCount, solved } = args;
+  const lead = ranked[0];
+  const lines = [
+    "STACKSLEUTH " + caseNumber + (solved ? " — SOLVED" : " — OPEN"),
+    "Error: " + explanation.title +
+      (explanation.file ? " (" + explanation.file + (explanation.line ? ":" + explanation.line : "") + ")" : ""),
+    lead
+      ? "Leading cause (" + lead.weight + "% after " + answeredCount + " interrogation answer" +
+        (answeredCount === 1 ? "" : "s") + "): " + lead.title
+      : "Leading cause: undetermined",
+    "Fix: " + explanation.fixSteps.join(" → "),
+    ...(explanation.fixCode ? ["Code: " + explanation.fixCode.replace(/\n/g, " ; ")] : []),
+    "Prevent: " + explanation.prevention,
+  ];
+  return lines.join("\n");
+}
+
+/* --------------------------- compare ----------------------------- */
+
+export type Comparison = {
+  samePattern: boolean;
+  sameCategory: boolean;
+  verdict: string;
+  a: Explanation;
+  b: Explanation;
+};
+
+export function compareErrors(first: string, second: string): Comparison {
+  const a = explain(first);
+  const b = explain(second);
+  const samePattern = a.matched && b.matched && a.id === b.id;
+  const sameCategory = a.category === b.category && a.category !== "Unknown";
+  const verdict = samePattern
+    ? "Same root cause. Both errors match \"" + a.title + "\" — fix it once, in one place, and both should die."
+    : sameCategory
+      ? "Related, not identical. Both live in " + a.category + " (\"" + a.title + "\" vs \"" + b.title +
+        "\") — one may be masking the other; fix the first and re-test."
+      : "Different problems. \"" + a.title + "\" (" + a.category + ") and \"" + b.title + "\" (" +
+        b.category + ") do not share a root cause — investigate them as separate cases.";
+  return { samePattern, sameCategory, verdict, a, b };
+}
+
+/* ---------------------- library examples ------------------------- */
+
+export const PATTERN_EXAMPLES: Record<string, string> = {
+  "py-module-not-found": "ModuleNotFoundError: No module named 'pandas' (File \"main.py\", line 3)",
+  "py-indentation": "IndentationError: unexpected indent (File \"app.py\", line 14)",
+  "py-name-error": "NameError: name 'total' is not defined (File \"cart.py\", line 22)",
+  "py-type-error": "TypeError: can only concatenate str (not \"int\") to str",
+  "py-key-error": "KeyError: 'email'",
+  "py-attribute-error": "AttributeError: 'NoneType' object has no attribute 'name'",
+  "py-syntax-error": "SyntaxError: invalid syntax (File \"main.py\", line 9)",
+  "py-zero-division": "ZeroDivisionError: division by zero",
+  "py-file-not-found": "FileNotFoundError: [Errno 2] No such file or directory: 'data.csv'",
+  "js-undefined-property": "TypeError: Cannot read properties of undefined (reading 'map') at Dashboard (app/page.tsx:42)",
+  "js-not-a-function": "TypeError: items.map is not a function",
+  "js-reference-error": "ReferenceError: window is not defined",
+  "js-syntax-unexpected": "SyntaxError: Unexpected token '<', \"<!DOCTYPE\" is not valid JSON",
+  "js-module-not-found": "Module not found: Can't resolve './components/Button'",
+  "cors": "Access to fetch at 'https://api.example.com' from origin 'http://localhost:3000' has been blocked by CORS policy: No 'Access-Control-Allow-Origin' header",
+  "hydration": "Error: Hydration failed because the server rendered HTML did not match the client",
+  "npm-eresolve": "npm ERR! code ERESOLVE — Could not resolve dependency: peer react@\"^18\" from some-lib",
+  "npm-eacces-enoent": "npm ERR! code ENOENT — syscall open, path 'package.json'",
+  "git-not-repo": "fatal: not a git repository (or any of the parent directories): .git",
+  "git-merge-conflict": "CONFLICT (content): Merge conflict in app/page.tsx — Automatic merge failed",
+  "git-rejected-push": "error: failed to push some refs — rejected, non-fast-forward, fetch first",
+  "git-detached-head": "You are in 'detached HEAD' state. HEAD detached at 9f31c2a",
+  "sql-relation": "ERROR: relation \"users\" does not exist",
+  "sql-duplicate-key": "duplicate key value violates unique constraint \"users_email_key\"",
+  "sql-syntax": "ERROR: syntax error at or near \"FORM\"",
+  "http-401-403": "Request failed with status code 403 Forbidden",
+  "http-404": "GET https://api.example.com/users/99 404 Not Found",
+  "http-500-502": "500 Internal Server Error",
+  "eaddrinuse": "Error: listen EADDRINUSE: address already in use :::3000",
+  "env-undefined": "Missing GEMINI_API_KEY environment variable is not set",
+  "react-hooks": "Invalid hook call. Hooks can only be called inside of the body of a function component",
+  "json-parse": "SyntaxError: Unexpected end of JSON input",
+};
+
+export function exampleForPattern(patternId: string): string {
+  return PATTERN_EXAMPLES[patternId] ?? "";
+}
