@@ -4,7 +4,7 @@
 
 ### Errors, explained. What broke. Why. Fix it.
 
-**Live demo:** https://stacksleuth.vercel.app
+**Live demo:** https://stacksleuth-five.vercel.app
 
 StackSleuth is an explainable error explainer. Paste a traceback, a console
 error, an npm failure — or describe the problem in your own words — and get a
